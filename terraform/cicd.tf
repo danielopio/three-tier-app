@@ -158,10 +158,13 @@ resource "aws_iam_role_policy" "github_deploy" {
         ]
       },
       {
-        Sid      = "ReadOidcProvider"
-        Effect   = "Allow"
-        Action   = ["iam:GetOpenIDConnectProvider"]
-        Resource = [data.aws_iam_openid_connect_provider.github.arn]
+        Sid    = "ReadOidcProvider"
+        Effect = "Allow"
+        Action = [
+          "iam:GetOpenIDConnectProvider",
+          "iam:ListOpenIDConnectProviders"
+        ]
+        Resource = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:oidc-provider/*"]
       }
     ]
   })
