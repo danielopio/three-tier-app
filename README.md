@@ -10,6 +10,7 @@ A small production-style system built and run with Terraform: a containerised we
 - `GET /orders/<id>` shows the order and its current status
 
 ## Architecture
+```
 user
 |
 v
@@ -35,6 +36,7 @@ ECS Fargate service, 2 tasks (private subnets, ARM64)
 v
 RDS PostgreSQL 16 (private subnets, no public access;
 app tasks and the Lambdas only)
+```
 
 
 Everything lives in one VPC (10.0.0.0/16) across two availability zones, defined as Terraform modules: `network`, `app`, `data`, `events`.
