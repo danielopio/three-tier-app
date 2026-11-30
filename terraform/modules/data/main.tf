@@ -1,4 +1,4 @@
-﻿resource "aws_db_subnet_group" "app" {
+resource "aws_db_subnet_group" "app" {
   name       = "${var.project}-db-subnets"
   subnet_ids = var.private_subnet_ids
 
@@ -18,6 +18,14 @@ resource "aws_security_group" "db" {
     to_port         = 5432
     protocol        = "tcp"
     security_groups = [var.tasks_security_group_id]
+  }
+
+  ingress {
+    description     = "PostgreSQL from the order worker Lambda"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [var.worker_security_group_id]
   }
 }
 
@@ -88,5 +96,6 @@ resource "aws_iam_role_policy" "read_db_secret" {
     ]
   })
 }
+
 
 

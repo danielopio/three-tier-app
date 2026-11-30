@@ -19,3 +19,14 @@ output "alb_dns_name" {
 output "db_endpoint" {
   value = module.data.db_endpoint
 }
+output "orders_queue_url" {
+  value = module.events.queue_url
+}
+
+output "orders_dlq_url" {
+  value = module.events.dlq_url
+}
+
+output "worker_ecr_repository_url" {
+  value = module.events.worker_ecr_repository_url
+}

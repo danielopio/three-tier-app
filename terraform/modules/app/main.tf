@@ -105,6 +105,10 @@ resource "aws_ecs_task_definition" "app" {
         {
           name  = "DB_SECRET_ARN"
           value = var.db_secret_arn
+        },
+        {
+          name  = "ORDER_QUEUE_URL"
+          value = var.order_queue_url
         }
       ]
 
@@ -223,4 +227,5 @@ resource "aws_ecs_service" "app" {
 
   depends_on = [aws_lb_listener.http]
 }
+
 

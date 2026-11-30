@@ -1,98 +1,95 @@
-﻿# Three-tier app on AWS
+﻿# Three-Tier Web App on AWS, with an Event-Driven Order Pipeline
 
-A production-style three-tier application built with Terraform: a custom VPC, an application load balancer, a Dockerized app on ECS Fargate, and RDS in a private subnet. Orders run through an event pipeline (SQS, EventBridge, Step Functions) with retries and a dead-letter queue. A CloudWatch dashboard and alarms watch the whole thing.
+A small production-style system built and run with Terraform: a containerised web app on ECS Fargate behind a load balancer, a private PostgreSQL database, and an asynchronous order pipeline (SQS, Lambda, EventBridge, Step Functions) that processes orders without the user waiting on it.
 
-This is the second of three portfolio projects. The first, a serverless SaaS API, is at github.com/danielopio/serverless-saas-api.
+**Live app:** http://three-tier-app-alb-681972780.us-east-2.elb.amazonaws.com
 
-Live app: http://three-tier-app-alb-681972780.us-east-2.elb.amazonaws.com (the /health route returns a small JSON ok, and /visits writes one row to the database and reads the latest rows back)
+- `GET /` service and architecture info as JSON
+- `GET /visits` writes one row to the database and reads the latest rows back
+- `POST /orders` accepts an order and returns immediately; the order is processed asynchronously
+- `GET /orders/<id>` shows the order and its current status
 
 ## Architecture
+user
+|
+v
+Application Load Balancer (public subnets, the only way in)
+|
+v
+ECS Fargate service, 2 tasks (private subnets, ARM64)
+|
+| \ POST /orders puts a message on
+| v
+| SQS orders queue ---- 3 failed tries ----> dead-letter queue
+| |
+| v
+| Lambda worker: validates the order, stores it,
+| | publishes an OrderStored event
+| v
+| EventBridge bus
+| |
+| v
+| Step Functions: order fulfilment
+| |- Lambda: mark the order confirmed
+| |- Lambda: mark the order complete
+v
+RDS PostgreSQL 16 (private subnets, no public access;
+app tasks and the Lambdas only)
 
-    Internet
-        |
-        v
-    Application load balancer, public subnets, port 80
-        |
-        v
-    ECS Fargate tasks x2, private subnets, port 8080, no public IPs
-        |
-        v
-    RDS PostgreSQL, private subnets, port 5432, app tasks only
 
-    The tasks pull their image from ECR and write logs to CloudWatch
-    through the NAT gateway. The database password lives in Secrets
-    Manager. The app fetches it each time it connects and never
-    stores it.
+Everything lives in one VPC (10.0.0.0/16) across two availability zones, defined as Terraform modules: `network`, `app`, `data`, `events`.
 
-## How it is built
+## How it works
 
-Day 1, the network:
+The synchronous half is a three-tier web app. The load balancer is the only public component. It forwards to two Fargate tasks in private subnets; the tasks read a database password from Secrets Manager on every connection and talk to PostgreSQL in private subnets. Security groups chain the path: the database accepts connections from the app tasks and the order Lambdas, and from nothing else. A visit counter proves the path end to end, because every page load writes a row and reads rows back.
 
-- One VPC, 10.0.0.0/16, in us-east-2, with DNS support and DNS hostnames on
-- Two public subnets, 10.0.1.0/24 and 10.0.2.0/24, across us-east-2a and us-east-2b, for the load balancer
-- Two private subnets, 10.0.11.0/24 and 10.0.12.0/24, for the app tasks and the database. No public IPs, and no route to the internet gateway
-- One internet gateway on the public side, and one NAT gateway in the first public subnet, so private resources can reach out without being reached
-- The network is a reusable Terraform module. The root module passes in the CIDRs and availability zones; nothing account-specific is hard-coded inside the module
+The asynchronous half starts when an order is placed. The app does not write the order to the database itself. It puts a message on the SQS queue and returns the order id at once, so a slow or failing downstream never blocks the person placing the order. A Lambda worker takes the message, validates it, stores the order, and publishes an event. A Step Functions state machine reacts to the event and moves the order through its lifecycle, confirmed then complete, calling a small Lambda for each status change.
 
-Day 2, the app tier:
+## Idempotency and failure handling
 
-- A small Flask app in a Docker image based on python:3.12-slim. Dependencies are pinned, and the app runs as a non-root user under gunicorn, a production server
-- The image lives in ECR, with scanning on push and immutable tags
-- An ECS Fargate service with a desired count of 2, one task in each private subnet, and no public IPs assigned. The tasks reach ECR and CloudWatch through the NAT gateway
-- The tasks run on ARM64 (Graviton). The build laptop is ARM-based, so the image is ARM. Matching the task architecture to the image is deliberate, and Graviton costs less per task
-- An application load balancer in the public subnets is the only way in: a listener on port 80, and a target group that health-checks /health every 30 seconds
-- Security groups are chained, and no wider than that: the load balancer takes port 80 from the internet, and the tasks take port 8080 only from the load balancer's security group. No rule reaches a task directly, and there is no SSH anywhere, because Fargate has none to open
-- Two IAM roles, kept separate the way ECS expects: an execution role that pulls the image and writes logs, and a task role for the app itself
+Queues deliver at least once, so the same order message can arrive twice. The worker is safe against that: the order id is the table's primary key and the insert is `ON CONFLICT DO NOTHING`, so a duplicate delivery changes nothing. Verified live: replaying an order's message left exactly one row, still complete.
 
-Day 3, the data tier:
+Failures are contained, not hidden:
 
-- RDS PostgreSQL 16.16 on db.t4g.micro, 20 GB of gp3 storage, encrypted, in a subnet group made only of the two private subnets. publicly_accessible is set to false in the code, not left at a default
-- Exactly one inbound rule on the database security group: port 5432, from the app tasks' security group only. Not from the load balancer, not from the whole VPC, not from the internet. A connection attempt from my laptop times out, which is the design working
-- The password is generated by Terraform, stored in Secrets Manager, and set on the database at creation. It appears in no file in this repo
-- The task role, empty on Day 2 on purpose, gained exactly one permission: read that one secret
-- The app gained a /visits route: each load writes one row and reads the latest rows back. /health does not touch the database, so a database problem can never pull a task out of the load balancer
-- Password rotation is one number in the code, the password keeper version. Bump it and apply, and Terraform changes the password in Secrets Manager and on the database together. The app picked the new password up on its next connection, with no restart. Proven on Day 3
+- A message the worker cannot process is retried (the queue's visibility timeout is 60 seconds, twice the worker's timeout) and after 3 attempts moves to a dead-letter queue, where it can be inspected and redriven. Verified live both ways: a parked order was redriven and completed, and an order with a negative amount was rejected by validation, never stored, and parked in the DLQ.
+- The state machine retries each step 3 times with backoff. There is deliberately no catch-all: a failure the retries cannot fix fails the execution loudly, in the open, in the execution history. An order keeps its last true status rather than pretending to progress.
+
+## Database password rotation, proven
+
+The database password is generated by Terraform (`random_password`), stored in Secrets Manager, and fetched by the app on every connection; it appears in no code, no environment variable, and no task definition. Rotation was proven, not assumed: the password resource's keeper value was bumped, an apply rotated the secret, and within about a minute the running app, with no redeploy and no restart, wrote its next row using the new password, because every connection asks Secrets Manager for the current value.
 
 ## Trade-offs I made on purpose
 
-- One NAT gateway instead of one per availability zone. It saves about $32 a month. If the zone hosting it fails, private resources in the other zone lose outbound access until it is fixed. Fine for a portfolio build, wrong for a system carrying real traffic
-- Single-AZ database instead of Multi-AZ, which roughly halves the database cost. The subnet group still spans both zones, so the placement is proven either way
-- Deletion protection off and no final snapshot on destroy, so the project can be torn down cleanly at the end. A real system keeps both on
-- Backups kept 7 days, logs kept 7 days. Enough to prove the habit, short enough to keep the bill down
-- Smallest sensible sizes everywhere: 256 CPU and 512 MB per task, db.t4g.micro for the database
-- HTTP only, no custom domain and no certificate. These projects exist to show hiring managers; a domain adds no signal
-- apply_immediately on the database, so changes land during the build instead of waiting for a maintenance window
+- **One NAT gateway for two private subnets.** A NAT gateway per zone is the high-availability textbook answer and costs roughly another $32/month. This is a portfolio workload with a $20/month spend cap on the account, so one gateway, documented, beats two by default.
+- **No load balancer in front of the database, no read replicas, no Multi-AZ.** One small PostgreSQL instance (db.t4g.micro) in a private subnet is the right size for this workload. The module layout leaves room to grow without restructuring.
+- **Fargate instead of EC2 for the app tier.** No instances to patch or size; the trade is a higher per-hour price than a tiny EC2 instance, accepted in exchange for not running servers.
+- **The app sends orders to a queue instead of writing them itself.** More moving parts than a direct insert, bought on purpose: the request returns fast, spikes land in the queue instead of the database, and a broken downstream shows up as queue depth rather than failed checkouts.
+- **One worker image, two entry points.** The order worker and the status changer are the same codebase and the same container image, with the handler chosen per function. One build, one dependency set, two narrow roles.
+- **No catch-all in the state machine.** Hiding failures behind a fallback state would make demos smoother and production blindness more likely. Loud failure is the feature.
 
 ## Rough monthly cost
 
-List prices in us-east-2, with everything running around the clock:
+At list prices in us-east-2, running 24/7: load balancer ~$16-22, Fargate (2 small ARM tasks) ~$15, NAT gateway ~$32 plus pennies of data, RDS db.t4g.micro with 20 GB ~$15. The event-driven pieces (SQS, Lambda, EventBridge, Step Functions) cost under $1 at this scale; most of their usage falls inside free allowances. **Total: about $80/month.** The NAT gateway is the single biggest line, which is why the one-gateway trade-off above matters.
 
-- NAT gateway: about $33
-- Application load balancer: about $17
-- Fargate, two tasks: about $14
-- RDS, the instance plus 20 GB of storage: about $15
-- Secrets Manager, CloudWatch, ECR and state storage: about $1
-- Total: roughly $80 a month while the stack stands
+## What broke along the way
 
-## What is next
+- **PostgreSQL 16.4 does not exist in this region's RDS catalog** (the catalog offers 16.11 to 16.16). The pin failed at apply time; the module now asks for 16.16. Lesson: pin versions the provider actually offers, not versions from memory.
+- **A database connection test from my laptop appeared to succeed.** The TCP probe connected to my own machine's PostgreSQL service on the same port, not to AWS. The private database was never reachable; only checking *what answered* (the local service's process id) told the truth.
+- **Terraform's default JSON encoder fought a hand-written JSON string** for a rotation test, and quoting an `aws` CLI argument inside PowerShell broke another. Both times the tooling was fine and the input shape was the bug.
+- **Lambda refused the worker's container image**: "image manifest, config or layer media type not supported." The image builder's default output includes provenance attestations Lambda does not accept. Rebuilt with attestations off and an explicit Docker output format, under a fresh tag, because the registry here is set to immutable tags.
+- **The new order endpoint crashed with `NameError: name 'request' is not defined`.** The import line named two helpers from the web framework and not the third. One-word fix, one new image, and a reminder to test the exact route you just wrote, not a neighbouring one.
+- **The worker's database test could not run on my laptop at all**: the PostgreSQL driver ships no Windows ARM64 wheel, at any version. The test moved inside the worker's own Linux container, which is the environment production runs anyway.
+- **The state machine failed at its second step.** After a task runs, the next state's input is the previous task's output, not the original event, so the order id path no longer existed. Fixed by giving the first step a `ResultPath`, so its result is tucked into a side field and the event flows through whole.
+- **The worker lost database access while the app kept working.** The database security group held the app's rule inline and the worker's rule as a separate standalone resource; a later apply revoked the standalone one. The diagnosis was three facts: the app read and wrote fine, the Lambda's connections were closed, and the group showed exactly one source. Both rules now live inline in one module.
+- **A duplicate-delivery test arrived with its quotes stripped.** PowerShell 5.1 removes quotes from strings passed to native programs, so the replayed message reached the queue malformed and the worker rejected it, correctly. Sending the message body from a file made the test honest; the intact duplicate was then absorbed with no second row.
+- **A UTF-8 byte-order mark from a text file broke a Lambda test payload** ("string argument should contain only ASCII characters"). Writing the payload as plain ASCII fixed it.
 
-- Day 4: the event pipeline (SQS, EventBridge, Step Functions) and CloudWatch monitoring
-- CI/CD with GitHub Actions and OIDC, the same pattern as Project 1. The image pushes and applies so far were manual on purpose: the manual path works first, then it gets automated
+## Security notes
 
-## What broke and how I fixed it
+- The database has no public address and its security group admits only the app tasks and the two order Lambdas.
+- Each Lambda has its own role: the worker can read the one database secret and publish to the one event bus; the status function can only read the secret. The app's task role can read the secret and send to the one orders queue. Nothing else.
+- State lives in S3 with native locking; no credentials are stored in the repo.
 
-Day 1 went clean: init, plan, apply, and the CLI checks matched the design exactly. Day 2 did not:
+## Teardown
 
-1. Docker Desktop would not start. The Virtual Machine Platform Windows feature was off, and Docker said so on its own screen. I ran wsl --install in an administrator PowerShell and restarted Windows. The engine still sat on "Starting the Docker Engine" and answered API calls with a 500 until I quit Docker Desktop, ran wsl --shutdown, and started it again. On Windows, Docker problems are usually WSL problems.
-
-2. The first ECR login failed with a 400 error. Piping aws ecr get-login-password straight into docker login in PowerShell mangles the password on the way through. Capturing the password in a variable first, then passing it to docker login, worked immediately. The push after the failed login failed too, for the obvious reason: no credentials.
-
-3. A targeted Terraform apply failed with Invalid target "module". PowerShell split the unquoted -target value at the first dot, so Terraform received only the word module. Quoting the target fixed it.
-
-Day 3 added three more:
-
-4. Terraform refused my new versions file: "Duplicate required providers configuration." A module gets exactly one required_providers block, and backend.tf already had it. The random provider declaration moved into the data module, which may declare its own.
-
-5. RDS rejected the database version: "Cannot find version 16.4 for postgres." RDS retires old minor versions from its catalog, and 16.4 was gone. I listed the versions actually on offer (16.11 to 16.16), pinned 16.16, and the apply went through. A pinned version is a claim about a catalog that changes; check the catalog.
-
-6. For about two minutes after the Day 3 apply, /visits returned 404 while / and /health stayed fine. Not a bug: the load balancer was still sending traffic to the old tasks while the new ones started. During a rolling replacement both versions serve briefly, and a new route only exists once the new tasks take over.
+`terraform destroy` removes everything in this repo. The account also has a $20/month spend cap and budget alerts as a backstop.

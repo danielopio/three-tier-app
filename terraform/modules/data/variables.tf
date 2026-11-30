@@ -17,3 +17,6 @@ variable "tasks_security_group_id" {
 variable "task_role_name" {
   type = string
 }
+variable "worker_security_group_id" {
+  type = string
+}

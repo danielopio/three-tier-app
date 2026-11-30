@@ -31,3 +31,7 @@ variable "image_uri" {
   type    = string
   default = ""
 }
+variable "worker_image_uri" {
+  type    = string
+  default = ""
+}

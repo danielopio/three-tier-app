@@ -40,3 +40,6 @@ variable "db_user" {
 variable "db_secret_arn" {
   type = string
 }
+variable "order_queue_url" {
+  type = string
+}
