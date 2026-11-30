@@ -85,6 +85,26 @@ resource "aws_ecs_task_definition" "app" {
         {
           name  = "PORT"
           value = "8080"
+        },
+        {
+          name  = "DB_HOST"
+          value = var.db_host
+        },
+        {
+          name  = "DB_PORT"
+          value = tostring(var.db_port)
+        },
+        {
+          name  = "DB_NAME"
+          value = var.db_name
+        },
+        {
+          name  = "DB_USER"
+          value = var.db_user
+        },
+        {
+          name  = "DB_SECRET_ARN"
+          value = var.db_secret_arn
         }
       ]
 
@@ -203,3 +223,4 @@ resource "aws_ecs_service" "app" {
 
   depends_on = [aws_lb_listener.http]
 }
+
