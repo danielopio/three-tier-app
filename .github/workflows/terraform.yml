@@ -1,0 +1,134 @@
+name: terraform
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  TF_DIR: terraform
+  ECR_REGISTRY: 330907588959.dkr.ecr.us-east-2.amazonaws.com
+  DEPLOY_ROLE: arn:aws:iam::330907588959:role/three-tier-app-github-deploy
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -no-color
+
+      - name: Read the image URIs the live system is running
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          echo "APP_IMAGE_URI=$(terraform output -raw app_image_uri)" >> "$GITHUB_ENV"
+          echo "WORKER_IMAGE_URI=$(terraform output -raw worker_image_uri)" >> "$GITHUB_ENV"
+
+      - name: Format check
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: Validate
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform validate -no-color
+
+      - name: Plan (against the running image URIs, so the plan is clean)
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform plan -no-color -var "image_uri=$APP_IMAGE_URI" -var "worker_image_uri=$WORKER_IMAGE_URI"
+
+      # Baseline run: reports findings without failing the pull
+      # request. Findings get fixed or skipped with a written
+      # reason, then soft_fail comes off.
+      - name: Checkov scan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform
+          framework: terraform
+          soft_fail: true
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -no-color
+
+      - name: Format check
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: Validate
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform validate -no-color
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set the image tag for this deploy
+        run: echo "TAG=$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_ENV"
+
+      - name: Build and push the app image (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.ECR_REGISTRY }}/three-tier-app:${{ env.TAG }}
+
+      - name: Build and push the worker image (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: worker
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.ECR_REGISTRY }}/three-tier-app-worker:${{ env.TAG }}
+
+      - name: Terraform apply with the new image URIs
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform apply -auto-approve -no-color \
+            -var "image_uri=$ECR_REGISTRY/three-tier-app:$TAG" \
+            -var "worker_image_uri=$ECR_REGISTRY/three-tier-app-worker:$TAG"
+
+      - name: Smoke test the live app
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          ALB=$(terraform output -raw alb_dns_name)
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://$ALB/health" || true)
+            if [ "$code" = "200" ]; then echo "App healthy at $ALB"; exit 0; fi
+            sleep 20
+          done
+          echo "App did not answer 200 at $ALB"; exit 1

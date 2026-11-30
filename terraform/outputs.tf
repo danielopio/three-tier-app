@@ -30,3 +30,19 @@ output "orders_dlq_url" {
 output "worker_ecr_repository_url" {
   value = module.events.worker_ecr_repository_url
 }
+
+output "app_image_uri" {
+  value = var.image_uri
+}
+
+output "worker_image_uri" {
+  value = var.worker_image_uri
+}
+
+output "alerts_topic_arn" {
+  value = module.monitoring.alerts_topic_arn
+}
+
+output "dashboard_name" {
+  value = module.monitoring.dashboard_name
+}

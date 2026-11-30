@@ -35,3 +35,7 @@ variable "worker_image_uri" {
   type    = string
   default = ""
 }
+variable "alert_email" {
+  type    = string
+  default = "danielbopio@gmail.com"
+}

@@ -1,4 +1,4 @@
-﻿resource "aws_sqs_queue" "orders_dlq" {
+resource "aws_sqs_queue" "orders_dlq" {
   name                      = "${var.project}-orders-dlq"
   message_retention_seconds = 1209600
 
