@@ -56,3 +56,13 @@ module "events" {
   worker_image_uri     = var.worker_image_uri
 }
 
+module "monitoring" {
+  source = "./modules/monitoring"
+
+  project                 = var.project
+  aws_region              = var.aws_region
+  alb_arn_suffix          = module.app.alb_arn_suffix
+  target_group_arn_suffix = module.app.target_group_arn_suffix
+  state_machine_arn       = module.events.state_machine_arn
+  alert_email             = var.alert_email
+}

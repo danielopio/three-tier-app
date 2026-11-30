@@ -41,6 +41,13 @@ resource "random_password" "db" {
 resource "aws_secretsmanager_secret" "db" {
   name = "${var.project}/db"
 
+  # Delete immediately on destroy. The default recovery window
+  # keeps the name reserved for days after a teardown, which
+  # blocked a same-day rebuild (Day 5) with "already scheduled
+  # for deletion". This secret holds a generated password for a
+  # demo stack, so there is nothing to recover.
+  recovery_window_in_days = 0
+
   tags = {
     Name = "${var.project}-db-secret"
   }
