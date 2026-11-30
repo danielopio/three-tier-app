@@ -97,8 +97,10 @@ resource "aws_iam_role_policy" "github_deploy" {
           "ecr:GetDownloadUrlForLayer",
           "ecr:InitiateLayerUpload",
           "ecr:ListImages",
+          "ecr:ListTagsForResource",
           "ecr:PutImage",
           "ecr:TagResource",
+          "ecr:UntagResource",
           "ecr:UploadLayerPart"
         ]
         Resource = [
@@ -142,7 +144,9 @@ resource "aws_iam_role_policy" "github_deploy" {
           "iam:GetRole",
           "iam:GetRolePolicy",
           "iam:ListAttachedRolePolicies",
+          "iam:ListPolicyTags",
           "iam:ListRolePolicies",
+          "iam:ListRoleTags",
           "iam:PassRole",
           "iam:PutRolePolicy",
           "iam:TagRole",
